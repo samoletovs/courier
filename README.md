@@ -86,6 +86,8 @@ Example links to embed in HTML:
 
 Returns an HTML confirmation page (200) or a 400/502 on error. No function key required — designed for recipient clicks.
 
+Each client IP may record 10 votes per rolling minute. Excess clicks receive `429` with a `Retry-After` header, and the vote is not recorded. The client IP comes from `X-Client-IP`, or from the last `X-Forwarded-For` entry, which the platform adds. Before storage, the IP is hashed. In production, the limits are kept in the same Blob Storage `rate-limits` container as the send limits. If that state is unavailable, the endpoint returns `503` and does not record the vote.
+
 ### `GET /api/feedback/export?code=<function-key>&p=<project>` — export votes
 
 Returns all recorded votes for a project as JSONL (`application/x-ndjson`), one JSON object per line:

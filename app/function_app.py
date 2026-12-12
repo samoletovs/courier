@@ -11,6 +11,7 @@ votes are appended to a per-project append-blob in the Function's storage accoun
 """
 
 import hashlib
+import ipaddress
 import json
 import logging
 import math
@@ -35,12 +36,14 @@ app = func.FunctionApp()
 
 MAX_BODY_BYTES = 256 * 1024  # cap payload size (HTML newsletters are small)
 MAX_ADDRESS_LENGTH = 320  # RFC 5321 max email address length
+# Every rate limit uses the same rolling window, so one in-memory sweep can expire all buckets.
+RATE_LIMIT_WINDOW_SECONDS = 60
 SEND_RATE_LIMIT = 10
-SEND_RATE_WINDOW_SECONDS = 60
-SEND_RATE_LIMIT_CONTAINER = "rate-limits"
-MAX_SEND_RATE_LIMIT_UPDATE_ATTEMPTS = 3
-_send_rate_limit_lock = threading.Lock()
-_send_rate_limit_requests: dict[str, deque[float]] = {}
+FEEDBACK_RATE_LIMIT = 10
+RATE_LIMIT_CONTAINER = "rate-limits"
+MAX_RATE_LIMIT_UPDATE_ATTEMPTS = 3
+_rate_limit_lock = threading.Lock()
+_rate_limit_requests: dict[str, deque[float]] = {}
 
 # --- Feedback ledger (append-blob per project) ------------------------------
 FEEDBACK_CONTAINER = "feedback"
@@ -223,37 +226,74 @@ def _acs_error_code(error) -> str | None:
     return str(code)[:100] if code else None
 
 
+def _rate_limit_bucket(identity: str | None, prefix: str = "") -> str:
+    # Hash caller identities so function keys and client IPs never become blob names.
+    return prefix + (hashlib.sha256(identity.encode("utf-8")).hexdigest() if identity else "anonymous")
+
+
 def _send_rate_limit_retry_after(req: func.HttpRequest) -> int | None:
     function_key = req.params.get("code") or req.headers.get("x-functions-key")
-    bucket = hashlib.sha256(function_key.encode("utf-8")).hexdigest() if function_key else "anonymous"
+    return _rate_limit_retry_after(_rate_limit_bucket(function_key), SEND_RATE_LIMIT)
+
+
+def _client_ip(req: func.HttpRequest) -> str | None:
+    """Best-effort client IP for anonymous endpoints.
+
+    App Service front ends overwrite X-Client-IP. Otherwise use the last
+    X-Forwarded-For entry, which is the one added by the platform; earlier entries can be
+    supplied by the client.
+    """
+    candidate = (req.headers.get("x-client-ip") or "").strip()
+    if not candidate:
+        forwarded = [part.strip() for part in (req.headers.get("x-forwarded-for") or "").split(",")]
+        candidate = next((part for part in reversed(forwarded) if part), "")
+    if candidate.startswith("[") and "]" in candidate:
+        candidate = candidate[1:].split("]", 1)[0]
+    elif candidate.count(":") == 1:
+        candidate = candidate.split(":", 1)[0]
+    try:
+        return str(ipaddress.ip_address(candidate))
+    except ValueError:
+        return None
+
+
+def _feedback_rate_limit_retry_after(req: func.HttpRequest) -> int | None:
+    client_ip = _client_ip(req)
+    if client_ip is None:
+        logging.warning("Feedback client IP unavailable; using the shared anonymous rate-limit bucket")
+    return _rate_limit_retry_after(_rate_limit_bucket(client_ip, prefix="feedback-"), FEEDBACK_RATE_LIMIT)
+
+
+def _rate_limit_retry_after(bucket: str, limit: int) -> int | None:
+    """Return seconds until the bucket may retry, or None after recording an allowed request."""
     if os.environ.get("AzureWebJobsStorage__accountName") or os.environ.get("AzureWebJobsStorage"):
-        return _shared_send_rate_limit_retry_after(bucket, time.time())
+        return _shared_rate_limit_retry_after(bucket, time.time(), limit)
 
     now = time.monotonic()
-    with _send_rate_limit_lock:
-        cutoff = now - SEND_RATE_WINDOW_SECONDS
-        for stale_bucket, timestamps in list(_send_rate_limit_requests.items()):
+    with _rate_limit_lock:
+        cutoff = now - RATE_LIMIT_WINDOW_SECONDS
+        for stale_bucket, timestamps in list(_rate_limit_requests.items()):
             while timestamps and timestamps[0] <= cutoff:
                 timestamps.popleft()
             if not timestamps:
-                del _send_rate_limit_requests[stale_bucket]
-        requests = _send_rate_limit_requests.setdefault(bucket, deque())
-        if len(requests) >= SEND_RATE_LIMIT:
-            return max(1, math.ceil(requests[0] + SEND_RATE_WINDOW_SECONDS - now))
+                del _rate_limit_requests[stale_bucket]
+        requests = _rate_limit_requests.setdefault(bucket, deque())
+        if len(requests) >= limit:
+            return max(1, math.ceil(requests[0] + RATE_LIMIT_WINDOW_SECONDS - now))
         requests.append(now)
     return None
 
 
-def _shared_send_rate_limit_retry_after(bucket: str, now: float) -> int | None:
+def _shared_rate_limit_retry_after(bucket: str, now: float, limit: int) -> int | None:
     service = _blob_service()
-    container = service.get_container_client(SEND_RATE_LIMIT_CONTAINER)
+    container = service.get_container_client(RATE_LIMIT_CONTAINER)
     try:
         container.create_container()
     except ResourceExistsError:
         pass
-    blob = service.get_blob_client(SEND_RATE_LIMIT_CONTAINER, f"{bucket}.json")
+    blob = service.get_blob_client(RATE_LIMIT_CONTAINER, f"{bucket}.json")
 
-    for _ in range(MAX_SEND_RATE_LIMIT_UPDATE_ATTEMPTS):
+    for _ in range(MAX_RATE_LIMIT_UPDATE_ATTEMPTS):
         try:
             downloader = blob.download_blob()
             properties = downloader.properties
@@ -268,10 +308,10 @@ def _shared_send_rate_limit_retry_after(bucket: str, now: float) -> int | None:
             timestamps = []
             etag = None
 
-        cutoff = now - SEND_RATE_WINDOW_SECONDS
+        cutoff = now - RATE_LIMIT_WINDOW_SECONDS
         timestamps = sorted(timestamp for timestamp in timestamps if cutoff < timestamp <= now)
-        if len(timestamps) >= SEND_RATE_LIMIT:
-            return max(1, math.ceil(timestamps[0] + SEND_RATE_WINDOW_SECONDS - now))
+        if len(timestamps) >= limit:
+            return max(1, math.ceil(timestamps[0] + RATE_LIMIT_WINDOW_SECONDS - now))
         timestamps.append(now)
 
         try:
@@ -287,7 +327,7 @@ def _shared_send_rate_limit_retry_after(bucket: str, now: float) -> int | None:
             return None
         except (ResourceExistsError, ResourceModifiedError):
             continue
-    raise RuntimeError("Send rate limit changed during update")
+    raise RuntimeError("Rate limit changed during update")
 
 
 @app.route(route="send", methods=["POST"], auth_level=func.AuthLevel.FUNCTION)
@@ -569,6 +609,23 @@ def _read_feedback(project: str) -> str:
 @app.route(route="feedback", methods=["GET"], auth_level=func.AuthLevel.ANONYMOUS)
 def feedback(req: func.HttpRequest) -> func.HttpResponse:
     """Record a 👍/👎 vote clicked from an email link. Anonymous, write-only."""
+    try:
+        retry_after = _feedback_rate_limit_retry_after(req)
+    except Exception:  # noqa: BLE001 — fail closed if shared rate limit state is unavailable
+        logging.exception("Feedback rate limiter unavailable")
+        return func.HttpResponse(
+            "<!DOCTYPE html><html><body><h1>Could not record — try again later</h1></body></html>",
+            status_code=503,
+            mimetype="text/html",
+        )
+    if retry_after is not None:
+        return func.HttpResponse(
+            "<!DOCTYPE html><html><body><h1>Too many votes — try again in a minute</h1></body></html>",
+            status_code=429,
+            mimetype="text/html",
+            headers={"Retry-After": str(retry_after)},
+        )
+
     project = (req.params.get("p") or "").strip().lower()
     verdict = (req.params.get("v") or "").strip().lower()
     url = (req.params.get("u") or "").strip()
