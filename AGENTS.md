@@ -2,6 +2,12 @@
 
 > Instructions for AI agents working in the `courier` project. Read with the lab-wide [PLATFORM.md](../.github/PLATFORM.md).
 
+## Diagram maintenance
+
+Update the [solution flow](README.md#solution-flow) in the same PR when a depicted
+trigger, decision, handoff, store or outcome changes. Check its source links and
+preview the diagram. An internal refactor that changes neither needs no redraw.
+
 ## What this project is
 
 The shared NauroLabs **email/notification service**. A small Python Function App that exposes `POST /api/send` and relays the message through **Azure Communication Services (ACS) Email** using a **user-assigned managed identity**. One ACS resource serves the whole lab.
