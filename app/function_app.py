@@ -18,6 +18,7 @@ import os
 import re
 import threading
 import time
+import uuid
 from collections import deque
 from datetime import datetime, timezone
 from typing import Protocol
@@ -216,6 +217,12 @@ def _as_list(value) -> list[str]:
     return []
 
 
+def _acs_error_code(error) -> str | None:
+    """Return only the stable ACS error code; error messages may contain recipient data."""
+    code = error.get("code") if isinstance(error, dict) else getattr(error, "code", None)
+    return str(code)[:100] if code else None
+
+
 def _send_rate_limit_retry_after(req: func.HttpRequest) -> int | None:
     function_key = req.params.get("code") or req.headers.get("x-functions-key")
     bucket = hashlib.sha256(function_key.encode("utf-8")).hexdigest() if function_key else "anonymous"
@@ -374,12 +381,18 @@ def send(req: func.HttpRequest) -> func.HttpResponse:
         poller = email_client.begin_send(message)
         result = poller.result()
     except Exception as exc:  # noqa: BLE001
-        logging.exception("ACS email send failed")
-        # The endpoint is key-protected and single-caller, so echoing the ACS error is worth
-        # far more than hiding it: without this the only symptom is a bare 502 and the next
-        # debugging session starts from zero.
+        # ACS messages can echo recipients or request data, so neither the response nor the
+        # log carries them. The request ID ties the caller's error to this log line.
+        request_id = uuid.uuid4().hex
+        logging.error(
+            "ACS email send failed request_id=%s error=%s status_code=%s code=%s",
+            request_id,
+            type(exc).__name__,
+            getattr(exc, "status_code", None),
+            _acs_error_code(getattr(exc, "error", None)),
+        )
         return func.HttpResponse(
-            json.dumps({"error": "send failed", "detail": f"{type(exc).__name__}: {exc}"[:500]}),
+            json.dumps({"error": "send failed", "requestId": request_id}),
             status_code=502,
             mimetype="application/json",
         )
@@ -402,9 +415,11 @@ def send(req: func.HttpRequest) -> func.HttpResponse:
 
     if str(status).lower() != "succeeded":
         err = result.get("error") if isinstance(result, dict) else getattr(result, "error", None)
-        logging.error("ACS email send did not succeed: status=%s id=%s error=%s", status, op_id, err)
+        logging.error(
+            "ACS email send did not succeed: status=%s id=%s code=%s", status, op_id, _acs_error_code(err)
+        )
         return func.HttpResponse(
-            json.dumps({"error": "send failed", "status": str(status), "detail": str(err)[:500] if err else None}),
+            json.dumps({"error": "send failed", "status": str(status), "id": op_id}),
             status_code=502,
             mimetype="application/json",
         )

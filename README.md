@@ -30,6 +30,11 @@ First consumer: the personal **Copilot Dispatch** weekly newsletter (config live
 
 Response: `{ "status": "Succeeded", "id": "<operation-id>" }`.
 
+If ACS rejects or fails the send, courier returns `502` with a generic body and never echoes ACS error text, which can contain recipient or request data:
+
+- `{ "error": "send failed", "requestId": "<request-id>" }` when the ACS call raises. The same request ID is logged with the exception type, HTTP status, and ACS error code.
+- `{ "error": "send failed", "status": "Failed", "id": "<operation-id>" }` when ACS reports a terminal non-success status. The log records the status, operation ID, and ACS error code.
+
 **Guardrails**
 - Recipients must match `ALLOWED_RECIPIENTS` (comma-separated emails/domains). Anything else is rejected — courier is **not** an open relay.
 - A `send` function-specific key is required. Store it as a secret in each caller (e.g. a GitHub Actions secret). Do not distribute the host key or the `recipients` function key to send-only callers.
