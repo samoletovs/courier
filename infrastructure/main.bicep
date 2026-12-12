@@ -200,6 +200,43 @@ resource feedbackContainer 'Microsoft.Storage/storageAccounts/blobServices/conta
   }
 }
 
+// Feedback rate-limit buckets (rate-limits/feedback-*.json) are one-minute vote counters
+// named by a keyed hash of the client IP. They are never read after their minute, so
+// delete them after a day. Lifecycle runs about once a day, so a blob can last up to ~2 days.
+// Send buckets in the same container are one per function key and are kept.
+resource storageLifecycle 'Microsoft.Storage/storageAccounts/managementPolicies@2023-05-01' = {
+  parent: storage
+  name: 'default'
+  properties: {
+    policy: {
+      rules: [
+        {
+          name: 'delete-feedback-rate-limit-buckets'
+          enabled: true
+          type: 'Lifecycle'
+          definition: {
+            filters: {
+              blobTypes: [
+                'blockBlob'
+              ]
+              prefixMatch: [
+                'rate-limits/feedback-'
+              ]
+            }
+            actions: {
+              baseBlob: {
+                delete: {
+                  daysAfterModificationGreaterThan: 1
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}
+
 // --- Azure Communication Services + Email -----------------------------------
 
 resource emailService 'Microsoft.Communication/emailServices@2023-04-01' = {

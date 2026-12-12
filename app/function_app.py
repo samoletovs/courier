@@ -11,12 +11,14 @@ votes are appended to a per-project append-blob in the Function's storage accoun
 """
 
 import hashlib
+import hmac
 import ipaddress
 import json
 import logging
 import math
 import os
 import re
+import secrets
 import threading
 import time
 import uuid
@@ -36,14 +38,21 @@ app = func.FunctionApp()
 
 MAX_BODY_BYTES = 256 * 1024  # cap payload size (HTML newsletters are small)
 MAX_ADDRESS_LENGTH = 320  # RFC 5321 max email address length
-# Every rate limit uses the same rolling window, so one in-memory sweep can expire all buckets.
-RATE_LIMIT_WINDOW_SECONDS = 60
 SEND_RATE_LIMIT = 10
+SEND_RATE_WINDOW_SECONDS = 60
+SEND_RATE_LIMIT_CONTAINER = "rate-limits"
+MAX_SEND_RATE_LIMIT_UPDATE_ATTEMPTS = 3
+_send_rate_limit_lock = threading.Lock()
+_send_rate_limit_requests: dict[str, deque[float]] = {}
+# Feedback votes are counted per fixed window: stored state holds a count, never a vote time.
 FEEDBACK_RATE_LIMIT = 10
-RATE_LIMIT_CONTAINER = "rate-limits"
-MAX_RATE_LIMIT_UPDATE_ATTEMPTS = 3
-_rate_limit_lock = threading.Lock()
-_rate_limit_requests: dict[str, deque[float]] = {}
+FEEDBACK_RATE_WINDOW_SECONDS = 60
+FEEDBACK_RATE_LIMIT_CONTAINER = "rate-limits"  # shared with send; storage lifecycle deletes feedback-* after a day
+MAX_FEEDBACK_RATE_LIMIT_UPDATE_ATTEMPTS = 3
+FEEDBACK_RATE_LIMIT_KEY_LABEL = b"courier/feedback-rate-limit/v1"
+_PROCESS_FEEDBACK_RATE_LIMIT_KEY = secrets.token_bytes(32)
+_feedback_rate_limit_lock = threading.Lock()
+_feedback_rate_limit_counts: dict[str, tuple[int, int]] = {}
 
 # --- Feedback ledger (append-blob per project) ------------------------------
 FEEDBACK_CONTAINER = "feedback"
@@ -226,14 +235,71 @@ def _acs_error_code(error) -> str | None:
     return str(code)[:100] if code else None
 
 
-def _rate_limit_bucket(identity: str | None, prefix: str = "") -> str:
-    # Hash caller identities so function keys and client IPs never become blob names.
-    return prefix + (hashlib.sha256(identity.encode("utf-8")).hexdigest() if identity else "anonymous")
-
-
 def _send_rate_limit_retry_after(req: func.HttpRequest) -> int | None:
     function_key = req.params.get("code") or req.headers.get("x-functions-key")
-    return _rate_limit_retry_after(_rate_limit_bucket(function_key), SEND_RATE_LIMIT)
+    bucket = hashlib.sha256(function_key.encode("utf-8")).hexdigest() if function_key else "anonymous"
+    if os.environ.get("AzureWebJobsStorage__accountName") or os.environ.get("AzureWebJobsStorage"):
+        return _shared_send_rate_limit_retry_after(bucket, time.time())
+
+    now = time.monotonic()
+    with _send_rate_limit_lock:
+        cutoff = now - SEND_RATE_WINDOW_SECONDS
+        for stale_bucket, timestamps in list(_send_rate_limit_requests.items()):
+            while timestamps and timestamps[0] <= cutoff:
+                timestamps.popleft()
+            if not timestamps:
+                del _send_rate_limit_requests[stale_bucket]
+        requests = _send_rate_limit_requests.setdefault(bucket, deque())
+        if len(requests) >= SEND_RATE_LIMIT:
+            return max(1, math.ceil(requests[0] + SEND_RATE_WINDOW_SECONDS - now))
+        requests.append(now)
+    return None
+
+
+def _shared_send_rate_limit_retry_after(bucket: str, now: float) -> int | None:
+    service = _blob_service()
+    container = service.get_container_client(SEND_RATE_LIMIT_CONTAINER)
+    try:
+        container.create_container()
+    except ResourceExistsError:
+        pass
+    blob = service.get_blob_client(SEND_RATE_LIMIT_CONTAINER, f"{bucket}.json")
+
+    for _ in range(MAX_SEND_RATE_LIMIT_UPDATE_ATTEMPTS):
+        try:
+            downloader = blob.download_blob()
+            properties = downloader.properties
+            etag = properties.get("etag") if isinstance(properties, dict) else getattr(properties, "etag", None)
+            if not etag:
+                raise ValueError("Stored rate limit has no ETag")
+            state = json.loads(downloader.readall().decode("utf-8"))
+            if not isinstance(state, dict) or not isinstance(state.get("timestamps"), list):
+                raise ValueError("Stored rate limit state is invalid")
+            timestamps = [float(timestamp) for timestamp in state["timestamps"]]
+        except ResourceNotFoundError:
+            timestamps = []
+            etag = None
+
+        cutoff = now - SEND_RATE_WINDOW_SECONDS
+        timestamps = sorted(timestamp for timestamp in timestamps if cutoff < timestamp <= now)
+        if len(timestamps) >= SEND_RATE_LIMIT:
+            return max(1, math.ceil(timestamps[0] + SEND_RATE_WINDOW_SECONDS - now))
+        timestamps.append(now)
+
+        try:
+            if etag is None:
+                blob.upload_blob(json.dumps({"timestamps": timestamps}), overwrite=False)
+            else:
+                blob.upload_blob(
+                    json.dumps({"timestamps": timestamps}),
+                    overwrite=True,
+                    etag=etag,
+                    match_condition=MatchConditions.IfNotModified,
+                )
+            return None
+        except (ResourceExistsError, ResourceModifiedError):
+            continue
+    raise RuntimeError("Send rate limit changed during update")
 
 
 def _client_ip(req: func.HttpRequest) -> str | None:
@@ -257,43 +323,62 @@ def _client_ip(req: func.HttpRequest) -> str | None:
         return None
 
 
+def _feedback_rate_limit_key(shared: bool) -> bytes:
+    """Secret HMAC key for feedback rate-limit buckets. Never log it.
+
+    FEEDBACK_RATE_LIMIT_KEY is preferred. Otherwise derive a key from the App Insights
+    connection string: every deployed instance has it, and it is not kept in the storage
+    account that holds the buckets. Without either, a per-process key keeps bucket names
+    unlinkable, but each instance then counts votes separately.
+    """
+    material = os.environ.get("FEEDBACK_RATE_LIMIT_KEY") or os.environ.get("APPLICATIONINSIGHTS_CONNECTION_STRING")
+    if material:
+        return hmac.new(material.encode("utf-8"), FEEDBACK_RATE_LIMIT_KEY_LABEL, hashlib.sha256).digest()
+    if shared:
+        logging.warning("Feedback rate-limit key unavailable; each instance counts votes separately")
+    return _PROCESS_FEEDBACK_RATE_LIMIT_KEY
+
+
 def _feedback_rate_limit_retry_after(req: func.HttpRequest) -> int | None:
+    """Count a vote in the client's fixed window; return seconds to wait when it is over the limit."""
     client_ip = _client_ip(req)
     if client_ip is None:
         logging.warning("Feedback client IP unavailable; using the shared anonymous rate-limit bucket")
-    return _rate_limit_retry_after(_rate_limit_bucket(client_ip, prefix="feedback-"), FEEDBACK_RATE_LIMIT)
+    shared = bool(os.environ.get("AzureWebJobsStorage__accountName") or os.environ.get("AzureWebJobsStorage"))
+    now = time.time()
+    window_start = int(now // FEEDBACK_RATE_WINDOW_SECONDS) * FEEDBACK_RATE_WINDOW_SECONDS
+    # Keyed and per window: the name cannot be brute-forced back to an IP or linked across windows.
+    identity = f"{window_start}|{client_ip or 'anonymous'}".encode("utf-8")
+    bucket = "feedback-" + hmac.new(_feedback_rate_limit_key(shared), identity, hashlib.sha256).hexdigest()
+    allowed = _shared_feedback_vote_allowed(bucket) if shared else _local_feedback_vote_allowed(bucket, window_start)
+    if allowed:
+        return None
+    return max(1, math.ceil(window_start + FEEDBACK_RATE_WINDOW_SECONDS - now))
 
 
-def _rate_limit_retry_after(bucket: str, limit: int) -> int | None:
-    """Return seconds until the bucket may retry, or None after recording an allowed request."""
-    if os.environ.get("AzureWebJobsStorage__accountName") or os.environ.get("AzureWebJobsStorage"):
-        return _shared_rate_limit_retry_after(bucket, time.time(), limit)
-
-    now = time.monotonic()
-    with _rate_limit_lock:
-        cutoff = now - RATE_LIMIT_WINDOW_SECONDS
-        for stale_bucket, timestamps in list(_rate_limit_requests.items()):
-            while timestamps and timestamps[0] <= cutoff:
-                timestamps.popleft()
-            if not timestamps:
-                del _rate_limit_requests[stale_bucket]
-        requests = _rate_limit_requests.setdefault(bucket, deque())
-        if len(requests) >= limit:
-            return max(1, math.ceil(requests[0] + RATE_LIMIT_WINDOW_SECONDS - now))
-        requests.append(now)
-    return None
+def _local_feedback_vote_allowed(bucket: str, window_start: int) -> bool:
+    with _feedback_rate_limit_lock:
+        for stale_bucket, (stale_window, _) in list(_feedback_rate_limit_counts.items()):
+            if stale_window < window_start:
+                del _feedback_rate_limit_counts[stale_bucket]
+        _, count = _feedback_rate_limit_counts.get(bucket, (window_start, 0))
+        if count >= FEEDBACK_RATE_LIMIT:
+            return False
+        _feedback_rate_limit_counts[bucket] = (window_start, count + 1)
+    return True
 
 
-def _shared_rate_limit_retry_after(bucket: str, now: float, limit: int) -> int | None:
+def _shared_feedback_vote_allowed(bucket: str) -> bool:
+    """Count one vote in the bucket's blob, which holds only {"count": n}."""
     service = _blob_service()
-    container = service.get_container_client(RATE_LIMIT_CONTAINER)
+    container = service.get_container_client(FEEDBACK_RATE_LIMIT_CONTAINER)
     try:
         container.create_container()
     except ResourceExistsError:
         pass
-    blob = service.get_blob_client(RATE_LIMIT_CONTAINER, f"{bucket}.json")
+    blob = service.get_blob_client(FEEDBACK_RATE_LIMIT_CONTAINER, f"{bucket}.json")
 
-    for _ in range(MAX_RATE_LIMIT_UPDATE_ATTEMPTS):
+    for _ in range(MAX_FEEDBACK_RATE_LIMIT_UPDATE_ATTEMPTS):
         try:
             downloader = blob.download_blob()
             properties = downloader.properties
@@ -301,33 +386,29 @@ def _shared_rate_limit_retry_after(bucket: str, now: float, limit: int) -> int |
             if not etag:
                 raise ValueError("Stored rate limit has no ETag")
             state = json.loads(downloader.readall().decode("utf-8"))
-            if not isinstance(state, dict) or not isinstance(state.get("timestamps"), list):
+            count = state.get("count") if isinstance(state, dict) else None
+            if type(count) is not int or count < 0:
                 raise ValueError("Stored rate limit state is invalid")
-            timestamps = [float(timestamp) for timestamp in state["timestamps"]]
         except ResourceNotFoundError:
-            timestamps = []
-            etag = None
+            count, etag = 0, None
 
-        cutoff = now - RATE_LIMIT_WINDOW_SECONDS
-        timestamps = sorted(timestamp for timestamp in timestamps if cutoff < timestamp <= now)
-        if len(timestamps) >= limit:
-            return max(1, math.ceil(timestamps[0] + RATE_LIMIT_WINDOW_SECONDS - now))
-        timestamps.append(now)
-
+        if count >= FEEDBACK_RATE_LIMIT:
+            return False
+        state_json = json.dumps({"count": count + 1})
         try:
             if etag is None:
-                blob.upload_blob(json.dumps({"timestamps": timestamps}), overwrite=False)
+                blob.upload_blob(state_json, overwrite=False)
             else:
                 blob.upload_blob(
-                    json.dumps({"timestamps": timestamps}),
+                    state_json,
                     overwrite=True,
                     etag=etag,
                     match_condition=MatchConditions.IfNotModified,
                 )
-            return None
+            return True
         except (ResourceExistsError, ResourceModifiedError):
             continue
-    raise RuntimeError("Rate limit changed during update")
+    raise RuntimeError("Feedback rate limit changed during update")
 
 
 @app.route(route="send", methods=["POST"], auth_level=func.AuthLevel.FUNCTION)
