@@ -86,6 +86,10 @@ Example links to embed in HTML:
 
 Returns an HTML confirmation page (200) or a 400/502 on error. No function key required — designed for recipient clicks.
 
+Each client IP may record 10 votes per fixed one-minute window (aligned to the clock minute). Excess clicks receive `429` with a `Retry-After` header that counts down to the next window, and the vote is not recorded. The client IP comes from `X-Client-IP`, or from the last `X-Forwarded-For` entry, which the platform adds. Requests that have neither header share one bucket. If the limiter state is unavailable, the endpoint returns `503` and does not record the vote.
+
+**What the limiter stores.** In production, there is one blob per client per minute in the Blob Storage `rate-limits` container: `rate-limits/feedback-<HMAC-SHA256(key, window start | client IP)>.json`. It contains only `{"count": n}`. It stores no IP address, no unkeyed hash of the IP and no vote time. Blob Storage still keeps each blob's own creation and last-modified times. The HMAC key comes from the optional `FEEDBACK_RATE_LIMIT_KEY` app setting. When that setting is absent, the key is derived from the existing `APPLICATIONINSIGHTS_CONNECTION_STRING` setting, so no new secret is required. If neither setting exists, each instance uses its own random key and counts votes separately. The key is never logged or stored. A storage lifecycle rule in `infrastructure/main.bicep` deletes these blobs once they are more than one day old. Lifecycle rules run about once a day, so a blob can remain for up to about two days. Locally, without storage, the counts are kept in memory for the current minute only.
+
 ### `GET /api/feedback/export?code=<function-key>&p=<project>` — export votes
 
 Returns all recorded votes for a project as JSONL (`application/x-ndjson`), one JSON object per line:
@@ -131,7 +135,7 @@ Function App → returns raw JSONL from the append-blob
 - User-assigned managed identity
 - Key Vault for the recipient allowlist, with managed-identity secret access
 - Log Analytics + Application Insights (30-day retention, 1 GB/day cap)
-- Storage account (Function host)
+- Storage account (Function host), with a lifecycle rule that deletes feedback rate-limit blobs after a day
 - **Communication Services** + **Email Communication Services** + **Azure-managed domain** + `donotreply` sender
 - Function App (Flex Consumption, Python 3.11)
 - Role assignment: **Contributor** on the ACS resource → the managed identity (ACS Entra data-plane path)
