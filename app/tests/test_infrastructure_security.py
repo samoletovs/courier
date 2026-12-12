@@ -1,9 +1,24 @@
 """Security invariants for the infrastructure template."""
 
+import re
 from pathlib import Path
 
 
 INFRASTRUCTURE = Path(__file__).parents[2] / "infrastructure" / "main.bicep"
+KEY_VAULT_PIN = re.compile(r"'Microsoft\.KeyVault/[\w/]+@([^']+)'")
+
+
+def test_key_vault_control_plane_api_survives_the_2027_retirement():
+    # Key Vault control-plane API versions before 2026-02-01 stop working on 2027-02-27.
+    pins = [
+        (bicep.name, version)
+        for bicep in sorted(INFRASTRUCTURE.parent.rglob("*.bicep"))
+        for version in KEY_VAULT_PIN.findall(bicep.read_text(encoding="utf-8"))
+    ]
+
+    assert len(pins) >= 2, "The vault and its allowlist secret must both be declared."
+    retiring = [(name, v) for name, v in pins if v < "2026-02-01" or "preview" in v.lower()]
+    assert not retiring, f"Retiring or preview Key Vault API versions: {retiring}"
 
 
 def test_recipient_allowlist_is_securely_provided_from_key_vault():

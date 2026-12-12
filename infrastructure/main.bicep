@@ -85,7 +85,7 @@ resource uami 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = {
 }
 
 // Keep the recipient allowlist out of Function App settings and deployment history.
-resource keyVault 'Microsoft.KeyVault/vaults@2023-07-01' = {
+resource keyVault 'Microsoft.KeyVault/vaults@2026-05-15' = {
   name: keyVaultName
   location: location
   tags: tags
@@ -100,7 +100,7 @@ resource keyVault 'Microsoft.KeyVault/vaults@2023-07-01' = {
   }
 }
 
-resource allowedRecipientsSecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = {
+resource allowedRecipientsSecret 'Microsoft.KeyVault/vaults/secrets@2026-05-15' = {
   parent: keyVault
   name: 'allowed-recipients'
   properties: {
