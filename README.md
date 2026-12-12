@@ -2,6 +2,23 @@
 
 > **Shared NauroLabs email/notification service.** Any project or agent POSTs a message; courier sends it via **Azure Communication Services (ACS) Email** using a managed identity. One ACS resource and one sender domain for the whole lab.
 
+## Solution flow
+
+A calling project supplies the email; courier decides whether it may be sent.
+Provider acceptance is a receipt for submission, not proof it reached an inbox.
+
+```mermaid
+flowchart TD
+    Project["Project submits an email"] --> Gate{"Request allowed and recipients on the list?"}
+    Gate -->|No| Reject["Reject without sending"]
+    Gate -->|Yes| Send["Submit to the email provider"]
+    Send -->|Accepted| Receipt["Return an acceptance receipt to the caller"]
+    Send -->|Failed| Error["Report the send failure"]
+```
+
+Follow the [send handler](app/function_app.py). The [architecture map](#architecture)
+also shows the optional feedback path.
+
 ## Why this exists
 
 NauroLabs had no way to send email. `courier` is the shared capability so projects don't each stand up their own mailer. It follows the [golden path](../.github/PLATFORM.md): managed identity (no connection strings in code), Bicep infra, App Insights, cost discipline.
